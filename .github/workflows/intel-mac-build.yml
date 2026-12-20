@@ -1,0 +1,163 @@
+name: GiroCrab Intel-Mac
+
+# GiroCrab.app for Intel Macs (x86_64), ad-hoc signed. x86_64 fixes: typed CGFloat
+# product in CompositionCharts.swift; RootView.body split into three parts and higher
+# type-checker limits (the x86_64 compiler gives up on the single long modifier chain).
+# The Rust core (generated/) is cached, so a retry only rebuilds the Swift app.
+
+on:
+  push:
+    paths: [.github/workflows/intel-mac-build.yml]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "GiroCrab tag or branch (upstream)"
+        default: v0.9.4
+
+permissions:
+  contents: read
+
+env:
+  BUILD_REF: ${{ inputs.ref || 'v0.9.4' }}
+  GIROCRAB_EXTRA_SWIFTC_FLAGS: >-
+    -Xswiftc -Xfrontend -Xswiftc -solver-scope-threshold=16777216
+    -Xswiftc -Xfrontend -Xswiftc -solver-trail-threshold=1073741824
+    -Xswiftc -Xfrontend -Xswiftc -solver-memory-threshold
+    -Xswiftc -Xfrontend -Xswiftc 4000000000
+
+jobs:
+  macos-x86_64:
+    runs-on: macos-15-intel
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: GiroCrab/GiroCrab
+          ref: ${{ env.BUILD_REF }}
+          persist-credentials: false
+      - run: sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+      - run: rustup toolchain install
+      - id: core-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: generated
+          key: intel-core-v1-${{ env.BUILD_REF }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'build-xcframework.sh') }}
+      - name: Build Rust core
+        run: ./build-xcframework.sh --check --strict-env || ./build-xcframework.sh --macos-only
+      - if: steps.core-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: generated
+          key: ${{ steps.core-cache.outputs.cache-primary-key }}
+      - name: Apply x86_64 fixes
+        run: |
+          perl -pi -e 's/let full = 168 \* textScale \* min\(typeScale, 1\.4\)/let full: CGFloat = 168 * textScale * CGFloat(min(typeScale, 1.4))/' GiroCrabApp/Sources/GiroCrabUI/CompositionCharts.swift
+          perl -pi -e 's/^(SWIFT_APP_ARGS=\(-c release --product GiroCrabMac)/$1 \$\{GIROCRAB_EXTRA_SWIFTC_FLAGS:-\}/' package-macos-app.sh
+          grep -q GIROCRAB_EXTRA_SWIFTC_FLAGS package-macos-app.sh
+          git diff
+      - name: Split RootView.body into three parts
+        run: |
+          python3 - GiroCrabApp/Sources/GiroCrabUI/RootView.swift <<'PY'
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          s = path.read_text(encoding="utf-8")
+
+          HEAD = "    var body: some View {\n        @Bindable var model = model\n        splitView\n"
+          CUT1 = "        .capturableSheet(item: $model.accountSelectionConnection)"
+          CUT2 = '        .alert("Status der Überweisung unklar"'
+          TAIL = "        .toastOverlay()\n    }\n"
+
+          if s.count(HEAD) != 1:
+              sys.exit(f"error: body head found {s.count(HEAD)} times")
+          start = s.index(HEAD)
+          b1 = s.index(CUT1, start)
+          b2 = s.index(CUT2, b1)
+          end = s.index(TAIL, b2) + len(TAIL)
+
+          chain1 = s[start + len(HEAD):b1]
+          chain2 = s[b1:b2]
+          chain3 = s[b2:end - len("    }\n")]
+
+          new = (
+              "    var body: some View {\n        @Bindable var model = model\n        bodyPart2\n" + chain3 + "    }\n\n"
+              "    @ViewBuilder private var bodyPart2: some View {\n        @Bindable var model = model\n        bodyPart1\n" + chain2 + "    }\n\n"
+              "    @ViewBuilder private var bodyPart1: some View {\n        @Bindable var model = model\n        splitView\n" + chain1 + "    }\n"
+          )
+          path.write_text(s[:start] + new + s[end:], encoding="utf-8")
+          print(f"split RootView.body: {chain1.count(chr(10))} + {chain2.count(chr(10))} + {chain3.count(chr(10))} lines")
+          PY
+          git diff --stat
+      - name: Build app (newest Xcode first)
+        run: |
+          for v in 26.3 26.2 26.1.1; do
+            [ -d /Applications/Xcode_$v.app ] || continue
+            sudo xcode-select -s /Applications/Xcode_$v.app/Contents/Developer
+            echo "== Xcode $v"
+            rm -rf GiroCrabApp/.build dist
+            ./package-macos-app.sh && exit 0
+            echo "::warning::Swift build failed with Xcode $v"
+          done
+          exit 1
+      - name: Check x86_64
+        run: |
+          sw_vers
+          for f in dist/GiroCrab.app/Contents/MacOS/GiroCrabMac dist/GiroCrab.app/Contents/Helpers/girocrab-mcp; do
+            echo "$f: $(lipo -archs "$f")"
+            lipo -archs "$f" | grep -q x86_64 || { echo "$f is not x86_64"; exit 1; }
+          done
+          otool -L dist/GiroCrab.app/Contents/MacOS/GiroCrabMac
+          mkdir -p diag
+          mv dist/GiroCrab-macOS-arm64.zip dist/GiroCrab-macOS-x86_64.zip
+          shasum -a 256 dist/GiroCrab-macOS-x86_64.zip | tee dist/SHA256SUMS.txt
+      # Launch twice: plain (as a user would) and rendering the demo window to a PNG.
+      # A Metal abort caused by the runner's missing GPU is a warning, any other exit fails.
+      # Output and crash reports go to the diag artifact.
+      - name: Launch tests
+        run: |
+          APP="$PWD/dist/GiroCrab.app/Contents/MacOS/GiroCrabMac"
+          crash() {
+            for d in ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports; do
+              ls -t "$d"/GiroCrab* 2>/dev/null | head -1
+            done | head -1
+          }
+          "$APP" > diag/launch.log 2>&1 &
+          PID=$!
+          sleep 10
+          if kill -0 $PID 2>/dev/null; then
+            echo "plain launch: still running after 10 s"; kill $PID
+          else
+            st=0; wait $PID || st=$?
+            echo "plain launch: exited with status $st"; cat diag/launch.log
+            c="$(crash)"; [ -n "$c" ] && { cp "$c" diag/; head -c 8000 "$c"; }
+            if grep -q "Target device architecture is nil" diag/launch.log; then
+              # GitHub's Intel runner has a paravirtual GPU that Metal cannot use
+              # (actions/runner-images#15251): no window can draw there.
+              echo "::warning::Runner has no usable GPU (Metal), window cannot be tested here"
+            else
+              touch diag/launch-failed
+            fi
+          fi
+          "$APP" --demo-seed --screenshot "$PWD/diag/demo.png" > diag/screenshot.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 90); do kill -0 $PID 2>/dev/null || break; sleep 1; done
+          kill $PID 2>/dev/null || true
+          st=0; wait $PID || st=$?
+          echo "screenshot launch: exit status $st"; cat diag/screenshot.log
+          ls -l diag
+          [ ! -e diag/launch-failed ] || exit 1
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics
+          path: diag
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GiroCrab-macOS-x86_64
+          path: |
+            dist/GiroCrab-macOS-x86_64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14
