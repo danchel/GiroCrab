@@ -7,7 +7,7 @@ name: GiroCrab Intel-Mac
 
 on:
   push:
-    paths: [.github/workflows/intel-mac-build.yml]
+    branches: [main]
   workflow_dispatch:
     inputs:
       ref:
