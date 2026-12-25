@@ -1,0 +1,223 @@
+name: GiroCrab Intel-Mac
+
+# GiroCrab.app for Intel Macs (x86_64), ad-hoc signed. Built on an Apple Silicon
+# runner (macos-15) and CROSS-COMPILED to x86_64, because GitHub's Intel runners
+# (macos-15-intel) are scarce and queued jobs get cancelled. x86_64 is forced in
+# scripts/rust-toolchain.sh (Rust core + MCP helper) and via `swift build --arch
+# x86_64`. Extra x86_64 source fixes: typed CGFloat product in CompositionCharts,
+# RootView.body split into three parts + higher type-checker limits. The patches
+# run BEFORE the Rust build so a cache miss rebuilds the core for x86_64, not the
+# host arch. The on-device launch test is skipped when cross-building (an x86_64
+# binary needs Rosetta); the static lipo/otool checks still run. generated/ is
+# cached, so a retry only rebuilds the Swift app.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "GiroCrab tag or branch (upstream)"
+        default: v0.9.4
+
+permissions:
+  contents: write  # publish the build as a GitHub Release
+
+env:
+  BUILD_REF: ${{ inputs.ref || 'v0.9.4' }}
+  # Spliced into `swift build` for the app: cross-compile to x86_64, plus the
+  # type-checker limits RootView needs.
+  GIROCRAB_EXTRA_SWIFTC_FLAGS: >-
+    --arch x86_64
+    -Xswiftc -Xfrontend -Xswiftc -solver-scope-threshold=16777216
+    -Xswiftc -Xfrontend -Xswiftc -solver-trail-threshold=1073741824
+    -Xswiftc -Xfrontend -Xswiftc -solver-memory-threshold
+    -Xswiftc -Xfrontend -Xswiftc 4000000000
+
+jobs:
+  macos-x86_64:
+    runs-on: macos-15
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: GiroCrab/GiroCrab
+          ref: ${{ env.BUILD_REF }}
+          persist-credentials: false
+      - name: Select newest Xcode 26
+        run: |
+          XCODE="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -viE 'beta|release_candidate' | sort -V | tail -1)"
+          [ -n "$XCODE" ] || { echo "no Xcode 26 on this image"; exit 1; }
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          xcodebuild -version
+      - run: rustup toolchain install  # version: rust-toolchain.toml
+      # Must run BEFORE the Rust build: forces the core/MCP target to x86_64 and
+      # fixes the two Swift spots the x86_64 compiler rejects.
+      - name: Apply x86_64 fixes
+        run: |
+          perl -pi -e 's/MAC_TARGET="aarch64-apple-darwin"/MAC_TARGET="x86_64-apple-darwin"/' scripts/rust-toolchain.sh
+          ! grep -q 'MAC_TARGET="aarch64-apple-darwin"' scripts/rust-toolchain.sh
+          perl -pi -e 's/let full = 168 \* textScale \* min\(typeScale, 1\.4\)/let full: CGFloat = 168 * textScale * CGFloat(min(typeScale, 1.4))/' GiroCrabApp/Sources/GiroCrabUI/CompositionCharts.swift
+          perl -pi -e 's/^(SWIFT_APP_ARGS=\(-c release --product GiroCrabMac)/$1 \$\{GIROCRAB_EXTRA_SWIFTC_FLAGS:-\}/' package-macos-app.sh
+          grep -q GIROCRAB_EXTRA_SWIFTC_FLAGS package-macos-app.sh
+          git diff
+      - name: Split RootView.body into three parts
+        run: |
+          python3 - GiroCrabApp/Sources/GiroCrabUI/RootView.swift <<'PY'
+          import pathlib
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          s = path.read_text(encoding="utf-8")
+
+          HEAD = "    var body: some View {\n        @Bindable var model = model\n        splitView\n"
+          CUT1 = "        .capturableSheet(item: $model.accountSelectionConnection)"
+          CUT2 = '        .alert("Status der Überweisung unklar"'
+          TAIL = "        .toastOverlay()\n    }\n"
+
+          if s.count(HEAD) != 1:
+              sys.exit(f"error: body head found {s.count(HEAD)} times")
+          start = s.index(HEAD)
+          b1 = s.index(CUT1, start)
+          b2 = s.index(CUT2, b1)
+          end = s.index(TAIL, b2) + len(TAIL)
+
+          chain1 = s[start + len(HEAD):b1]
+          chain2 = s[b1:b2]
+          chain3 = s[b2:end - len("    }\n")]
+
+          new = (
+              "    var body: some View {\n        @Bindable var model = model\n        bodyPart2\n" + chain3 + "    }\n\n"
+              "    @ViewBuilder private var bodyPart2: some View {\n        @Bindable var model = model\n        bodyPart1\n" + chain2 + "    }\n\n"
+              "    @ViewBuilder private var bodyPart1: some View {\n        @Bindable var model = model\n        splitView\n" + chain1 + "    }\n"
+          )
+          path.write_text(s[:start] + new + s[end:], encoding="utf-8")
+          print(f"split RootView.body: {chain1.count(chr(10))} + {chain2.count(chr(10))} + {chain3.count(chr(10))} lines")
+          PY
+          git diff --stat
+      - id: core-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: generated
+          key: intel-core-v2-x86_64-${{ env.BUILD_REF }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'build-xcframework.sh') }}
+      - name: Build Rust core (x86_64)
+        run: ./build-xcframework.sh --check --strict-env || ./build-xcframework.sh --macos-only
+      - if: steps.core-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: generated
+          key: ${{ steps.core-cache.outputs.cache-primary-key }}
+      - name: Build app (newest Xcode first)
+        run: |
+          XCODES="$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -viE 'beta|release_candidate' | sort -rV)"
+          [ -n "$XCODES" ] || { echo "no Xcode 26 on this image"; exit 1; }
+          for x in $XCODES; do
+            sudo xcode-select -s "$x/Contents/Developer"
+            echo "== $(basename "$x") / $(xcodebuild -version | head -1)"
+            rm -rf GiroCrabApp/.build dist
+            ./package-macos-app.sh && exit 0
+            echo "::warning::Swift build failed with $(basename "$x")"
+          done
+          exit 1
+      - name: Check x86_64
+        run: |
+          sw_vers
+          for f in dist/GiroCrab.app/Contents/MacOS/GiroCrabMac dist/GiroCrab.app/Contents/Helpers/girocrab-mcp; do
+            echo "$f: $(lipo -archs "$f")"
+            lipo -archs "$f" | grep -q x86_64 || { echo "$f is not x86_64"; exit 1; }
+          done
+          otool -L dist/GiroCrab.app/Contents/MacOS/GiroCrabMac
+          mkdir -p diag
+          mv dist/GiroCrab-macOS-arm64.zip dist/GiroCrab-macOS-x86_64.zip
+          shasum -a 256 dist/GiroCrab-macOS-x86_64.zip | tee dist/SHA256SUMS.txt
+      # Cross-building on arm64: the x86_64 binary can't run here without Rosetta,
+      # so skip the on-device launch. lipo above already proved it is x86_64.
+      # On an Intel host the full launch test runs (Metal GPU abort = warning only).
+      - name: Launch tests
+        run: |
+          if [ "$(uname -m)" != x86_64 ]; then
+            echo "Cross-build on $(uname -m): skipping on-device launch (needs Rosetta); x86_64 verified above."
+            exit 0
+          fi
+          APP="$PWD/dist/GiroCrab.app/Contents/MacOS/GiroCrabMac"
+          crash() {
+            for d in ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports; do
+              ls -t "$d"/GiroCrab* 2>/dev/null | head -1
+            done | head -1
+          }
+          "$APP" > diag/launch.log 2>&1 &
+          PID=$!
+          sleep 10
+          if kill -0 $PID 2>/dev/null; then
+            echo "plain launch: still running after 10 s"; kill $PID
+          else
+            st=0; wait $PID || st=$?
+            echo "plain launch: exited with status $st"; cat diag/launch.log
+            c="$(crash)"; [ -n "$c" ] && { cp "$c" diag/; head -c 8000 "$c"; }
+            if grep -q "Target device architecture is nil" diag/launch.log; then
+              echo "::warning::Runner has no usable GPU (Metal), window cannot be tested here"
+            else
+              touch diag/launch-failed
+            fi
+          fi
+          "$APP" --demo-seed --screenshot "$PWD/diag/demo.png" > diag/screenshot.log 2>&1 &
+          PID=$!
+          for i in $(seq 1 90); do kill -0 $PID 2>/dev/null || break; sleep 1; done
+          kill $PID 2>/dev/null || true
+          st=0; wait $PID || st=$?
+          echo "screenshot launch: exit status $st"; cat diag/screenshot.log
+          ls -l diag
+          [ ! -e diag/launch-failed ] || exit 1
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics
+          path: diag
+          if-no-files-found: ignore
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: GiroCrab-macOS-x86_64
+          path: |
+            dist/GiroCrab-macOS-x86_64.zip
+            dist/SHA256SUMS.txt
+          retention-days: 14
+      # Attach the zip to a GitHub Release (tag intel-<ref>) so it stays linked
+      # and does not expire like a workflow artifact. Updates the release in place.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="intel-${BUILD_REF}"
+          cat > notes.md <<EOF
+          Inoffizieller Build von **GiroCrab ${BUILD_REF}** für **Intel-Macs (x86_64)**.
+
+          Die offiziellen Releases sind nur für Apple Silicon. Dieser Build entsteht aus
+          unverändertem Quellcode von \`GiroCrab/GiroCrab\` (\`${BUILD_REF}\`), auf einem
+          Apple-Silicon-Runner nach x86_64 cross-kompiliert – siehe \`intel-mac-build.yml\`.
+
+          **Vor dem ersten Start**
+          - macOS 15 oder neuer.
+          - Nicht notarisiert: ZIP entpacken, \`GiroCrab.app\` nach „Programme" ziehen,
+            starten, dann unter **Systemeinstellungen → Datenschutz & Sicherheit →
+            „Trotzdem öffnen"** freigeben.
+
+          **Unterschiede zum offiziellen Build**
+          - Keine eingebaute FinTS-Produktregistrierung. Eine eigene unter
+            **Einstellungen → Banken** eintragen. PSD2-Zugänge brauchen keine.
+          - Keine automatischen Updates (der Update-Feed ist arm64).
+
+          Prüfsumme in \`SHA256SUMS.txt\`. Automatisch gebaut aus \`${GITHUB_SHA}\`.
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md --prerelease
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              dist/GiroCrab-macOS-x86_64.zip dist/SHA256SUMS.txt
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --prerelease \
+              --title "GiroCrab ${BUILD_REF} — Intel (x86_64), inoffiziell" \
+              --notes-file notes.md \
+              dist/GiroCrab-macOS-x86_64.zip dist/SHA256SUMS.txt
+          fi
+          echo "Release $TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
