@@ -15,7 +15,7 @@ on:
         default: v0.9.4
 
 permissions:
-  contents: read
+  contents: write  # publish the build as a GitHub Release
 
 env:
   BUILD_REF: ${{ inputs.ref || 'v0.9.4' }}
@@ -161,3 +161,42 @@ jobs:
             dist/GiroCrab-macOS-x86_64.zip
             dist/SHA256SUMS.txt
           retention-days: 14
+      # Attach the zip to a GitHub Release (tag intel-<ref>) so it stays linked
+      # and does not expire like a workflow artifact. Updates the release in place.
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="intel-${BUILD_REF}"
+          cat > notes.md <<EOF
+          Inoffizieller Build von **GiroCrab ${BUILD_REF}** für **Intel-Macs (x86_64)**.
+
+          Die offiziellen Releases sind nur für Apple Silicon. Dieser Build entsteht aus
+          unverändertem Quellcode von \`GiroCrab/GiroCrab\` (\`${BUILD_REF}\`) mit zwei
+          Anpassungen, die nur der x86_64-Compiler braucht – siehe \`intel-mac-build.yml\`.
+
+          **Vor dem ersten Start**
+          - macOS 15 oder neuer.
+          - Nicht notarisiert: ZIP entpacken, \`GiroCrab.app\` nach „Programme" ziehen,
+            starten, dann unter **Systemeinstellungen → Datenschutz & Sicherheit →
+            „Trotzdem öffnen"** freigeben.
+
+          **Unterschiede zum offiziellen Build**
+          - Keine eingebaute FinTS-Produktregistrierung. Eine eigene unter
+            **Einstellungen → Banken** eintragen. PSD2-Zugänge brauchen keine.
+          - Keine automatischen Updates (der Update-Feed ist arm64).
+
+          Prüfsumme in \`SHA256SUMS.txt\`. Automatisch gebaut aus \`${GITHUB_SHA}\`.
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md --prerelease
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              dist/GiroCrab-macOS-x86_64.zip dist/SHA256SUMS.txt
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --prerelease \
+              --title "GiroCrab ${BUILD_REF} — Intel (x86_64), inoffiziell" \
+              --notes-file notes.md \
+              dist/GiroCrab-macOS-x86_64.zip dist/SHA256SUMS.txt
+          fi
+          echo "Release $TAG: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$TAG"
